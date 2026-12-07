@@ -1,11 +1,11 @@
 #include "cli.hpp"
 #include "movegen.hpp"
+#include "search.hpp"
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
 #include <iostream>
 #include <print>
-#include <random>
 #include <sstream>
 #include <vector>
 
@@ -119,13 +119,12 @@ void run_cli_loop() {
     std::vector<Move> move_history;
     history.reserve(512);
 
-    std::mt19937 rng(std::random_device{}());
-    bool auto_reply = true; // Bot plays Black automatically with random legal moves
+    bool auto_reply = true; // Bot plays Black automatically via Alpha-Beta search
 
-    std::println("=== Spell Chess Engine CLI (Phase 1 Debug & Play Mode) ===");
+    std::println("=== Spell Chess Engine CLI (Phase 2 Alpha-Beta Search Mode) ===");
     std::println("Commands:");
     std::println("  <move>              e.g. 'e2e4', 'e7e8q', 'freeze e4 e2e4', 'jump d2 d1h5'");
-    std::println("  bot on/off          Toggle automatic random bot reply (currently ON for Black)");
+    std::println("  bot on/off          Toggle automatic engine reply (currently ON for Black)");
     std::println("  undo                Undo last ply");
     std::println("  moves               Show sample legal moves & total count");
     std::println("  fen <fen_string>    Load custom FEN position");
@@ -133,6 +132,7 @@ void run_cli_loop() {
 
     print_board(pos);
 
+    TranspositionTable tt(64);
     std::string line;
     while (true) {
         const bool w_king_alive = pos.pieces[static_cast<int>(Piece::WKing)] != 0;
@@ -155,11 +155,12 @@ void run_cli_loop() {
             break;
         }
 
-        // Bot turn (currently random legal move; will plug into Alpha-Beta search in Phase 2)
+        // Bot turn (Alpha-Beta + Transposition Table + Spell Pruning)
         if (auto_reply && pos.side_to_move == Color::Black) {
-            std::uniform_int_distribution<std::size_t> dist(0, legal.size() - 1);
-            const Move bot_move = legal.moves[dist(rng)];
-            std::println("Bot plays: {}", move_to_string(bot_move));
+            const SearchResult res = find_best_move(pos, tt, SearchLimits{5, 800});
+            const Move bot_move = res.best_move;
+            std::println("Bot plays: {} (depth {}, eval {:+.2f}, {} nodes)",
+                         move_to_string(bot_move), res.depth, res.score / 100.0, res.nodes);
             history.emplace_back();
             pos.make_move(bot_move, history.back());
             move_history.push_back(bot_move);
@@ -208,6 +209,7 @@ void run_cli_loop() {
             pos.set_fen(rest);
             history.clear();
             move_history.clear();
+            tt.clear();
             print_board(pos);
         } else {
             auto parsed = parse_user_move(pos, line);
@@ -228,7 +230,8 @@ void run_gui_protocol() {
     pos.set_fen("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1");
     std::vector<StateInfo> history;
     std::vector<Move> move_history;
-    std::mt19937 rng(std::random_device{}());
+
+    TranspositionTable tt(64);
 
     auto send_state = [&]() {
         std::string board_str(64, '.');
@@ -272,6 +275,7 @@ void run_gui_protocol() {
             pos.set_fen("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1");
             history.clear();
             move_history.clear();
+            tt.clear();
             send_state();
         } else if (line == "undo") {
             if (!move_history.empty()) {
@@ -281,14 +285,11 @@ void run_gui_protocol() {
             }
             send_state();
         } else if (line == "bot") {
-            MoveList legal{};
-            generate_legal_moves(pos, legal);
-            if (!legal.empty()) {
-                std::uniform_int_distribution<std::size_t> dist(0, legal.size() - 1);
-                const Move bm = legal.moves[dist(rng)];
+            const SearchResult res = find_best_move(pos, tt, SearchLimits{5, 800});
+            if (res.best_move != Move{}) {
                 history.emplace_back();
-                pos.make_move(bm, history.back());
-                move_history.push_back(bm);
+                pos.make_move(res.best_move, history.back());
+                move_history.push_back(res.best_move);
             }
             send_state();
         } else {

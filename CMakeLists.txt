@@ -12,6 +12,9 @@ add_library(engine_core
     src/position.cpp
     src/bitboard.cpp
     src/movegen.cpp
+    src/eval.cpp
+    src/tt.cpp
+    src/search.cpp
     src/cli.cpp
 )
 target_include_directories(engine_core PUBLIC src)
