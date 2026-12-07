@@ -1,0 +1,6 @@
+build/
+gui/.venv/
+__pycache__/
+*.pyc
+project_dump.txt
+.vscode/
