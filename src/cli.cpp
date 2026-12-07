@@ -37,6 +37,15 @@ std::string trim_lower(std::string_view sv) {
     return out;
 }
 
+std::vector<std::uint64_t> extract_key_history(const std::vector<StateInfo>& history) {
+    std::vector<std::uint64_t> keys;
+    keys.reserve(history.size());
+    for (const auto& st : history) {
+        keys.push_back(st.zobrist_key);
+    }
+    return keys;
+}
+
 } // namespace
 
 std::string move_to_string(Move m) {
@@ -121,7 +130,7 @@ void run_cli_loop() {
 
     bool auto_reply = true; // Bot plays Black automatically via Alpha-Beta search
 
-    std::println("=== Spell Chess Engine CLI (Phase 2 Alpha-Beta Search Mode) ===");
+    std::println("=== Spell Chess Engine CLI (Phase 3 Search Mode) ===");
     std::println("Commands:");
     std::println("  <move>              e.g. 'e2e4', 'e7e8q', 'freeze e4 e2e4', 'jump d2 d1h5'");
     std::println("  bot on/off          Toggle automatic engine reply (currently ON for Black)");
@@ -155,9 +164,10 @@ void run_cli_loop() {
             break;
         }
 
-        // Bot turn (Alpha-Beta + Transposition Table + Spell Pruning)
+        // Bot turn (Alpha-Beta + TT + LMR + Spell-Safe NMP + Repetition Detection)
         if (auto_reply && pos.side_to_move == Color::Black) {
-            const SearchResult res = find_best_move(pos, tt, SearchLimits{5, 800});
+            const auto key_history = extract_key_history(history);
+            const SearchResult res = find_best_move(pos, tt, SearchLimits{7, 800}, key_history);
             const Move bot_move = res.best_move;
             std::println("Bot plays: {} (depth {}, eval {:+.2f}, {} nodes)",
                          move_to_string(bot_move), res.depth, res.score / 100.0, res.nodes);
@@ -285,7 +295,8 @@ void run_gui_protocol() {
             }
             send_state();
         } else if (line == "bot") {
-            const SearchResult res = find_best_move(pos, tt, SearchLimits{5, 800});
+            const auto key_history = extract_key_history(history);
+            const SearchResult res = find_best_move(pos, tt, SearchLimits{7, 800}, key_history);
             if (res.best_move != Move{}) {
                 history.emplace_back();
                 pos.make_move(res.best_move, history.back());

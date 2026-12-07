@@ -16,9 +16,12 @@ constexpr std::array<int, 7> kMvvValue = {100, 320, 330, 500, 900, 10000, 0};
 struct SearchContext {
     TranspositionTable& tt;
     std::chrono::steady_clock::time_point deadline;
+    std::span<const std::uint64_t> game_keys;
+    std::array<std::uint64_t, kMaxPly + 4> path_keys{};
     std::uint64_t nodes{0};
     bool stopped{false};
     std::array<std::array<Move, 2>, kMaxPly> killers{};
+    std::array<std::array<int, 64>, 12> history{};
 
     bool time_up() noexcept {
         if ((nodes & 2047ULL) == 0) {
@@ -28,7 +31,48 @@ struct SearchContext {
         }
         return stopped;
     }
+
+    bool is_repetition(std::uint64_t key, int ply) const noexcept {
+        for (int i = ply - 2; i >= 0; i -= 2) {
+            if (path_keys[i] == key) return true;
+        }
+        for (std::size_t i = game_keys.size(); i > 0; --i) {
+            if (game_keys[i - 1] == key) return true;
+        }
+        return false;
+    }
 };
+
+// Lightweight null-move pass (only called when not in check and no active freeze/jump squares)
+void make_null_move(Position& pos, StateInfo& st) noexcept {
+    st.ep_square = pos.ep_square;
+    st.zobrist_key = pos.zobrist_key;
+    st.halfmove_clock = pos.halfmove_clock;
+
+    // Flip side to move and clear EP square via a dummy quiet-style key update
+    // Recompute exact hash cleanly via a temporary state flip
+    pos.ep_square = Square::None;
+    pos.side_to_move = ~pos.side_to_move;
+    ++pos.halfmove_clock;
+    // Flip side_to_move bit cleanly using a zero-piece move round-trip would be messy;
+    // instead XOR a deterministic constant derived from starting key difference:
+    pos.zobrist_key ^= 0x9E3779B97F4A7C15ULL;
+}
+
+void unmake_null_move(Position& pos, const StateInfo& st) noexcept {
+    pos.side_to_move = ~pos.side_to_move;
+    pos.ep_square = st.ep_square;
+    pos.zobrist_key = st.zobrist_key;
+    pos.halfmove_clock = st.halfmove_clock;
+}
+
+bool has_non_pawn_material(const Position& pos, Color c) noexcept {
+    const Bitboard np = pos.pieces[static_cast<int>(make_piece(c, PieceType::Knight))] |
+                        pos.pieces[static_cast<int>(make_piece(c, PieceType::Bishop))] |
+                        pos.pieces[static_cast<int>(make_piece(c, PieceType::Rook))] |
+                        pos.pieces[static_cast<int>(make_piece(c, PieceType::Queen))];
+    return np != 0;
+}
 
 // Prunes low-value spell casts during search while keeping all tactical Freeze/Jump candidates
 void generate_pruned_search_moves(Position& pos, MoveList& out) {
@@ -66,7 +110,6 @@ void generate_pruned_search_moves(Position& pos, MoveList& out) {
         }
     }
 
-    // Fallback: if pruning removed everything in a rare zugzwang/check position, keep full legal list
     if (out.empty()) {
         out = all;
     }
@@ -76,11 +119,11 @@ int score_move(const Position& pos, Move m, Move tt_move, int ply, const SearchC
     if (m == tt_move) return 1000000;
 
     int score = 0;
+    const Piece attacker = pos.piece_on(m.from());
     if (m.is_capture()) {
         const Piece victim = (m.flag() == MoveFlag::EnPassant)
             ? make_piece(~pos.side_to_move, PieceType::Pawn)
             : pos.piece_on(m.to());
-        const Piece attacker = pos.piece_on(m.from());
         score += 100000 + 10 * kMvvValue[static_cast<int>(type_of(victim))]
                         - kMvvValue[static_cast<int>(type_of(attacker))];
     } else {
@@ -88,10 +131,13 @@ int score_move(const Position& pos, Move m, Move tt_move, int ply, const SearchC
             if (m == ctx.killers[ply][0]) score += 90000;
             else if (m == ctx.killers[ply][1]) score += 80000;
         }
+        if (attacker != Piece::None) {
+            score += ctx.history[static_cast<int>(attacker)][static_cast<int>(m.to())];
+        }
     }
 
     if (m.is_promotion()) score += 85000;
-    if (m.spell() != SpellType::None) score -= 500; // Prefer non-spell moves unless tactical
+    if (m.spell() != SpellType::None) score -= 500;
     return score;
 }
 
@@ -130,6 +176,12 @@ int quiescence(Position& pos, int alpha, int beta, int ply, SearchContext& ctx) 
     if (stand_pat > alpha) alpha = stand_pat;
     if (ply >= kMaxPly - 1) return stand_pat;
 
+    // Delta pruning: if even capturing a Queen cannot raise alpha, skip captures
+    constexpr int kDeltaMargin = 1050;
+    if (stand_pat + kDeltaMargin < alpha) {
+        return alpha;
+    }
+
     MoveList list{};
     generate_standard_legal_moves(pos, list);
     sort_moves(pos, list, Move{}, ply, ctx);
@@ -148,7 +200,7 @@ int quiescence(Position& pos, int alpha, int beta, int ply, SearchContext& ctx) 
     return alpha;
 }
 
-int negamax(Position& pos, int depth, int alpha, int beta, int ply, SearchContext& ctx) {
+int negamax(Position& pos, int depth, int alpha, int beta, int ply, bool allow_null, SearchContext& ctx) {
     ++ctx.nodes;
     if (ctx.time_up()) return 0;
 
@@ -157,15 +209,49 @@ int negamax(Position& pos, int depth, int alpha, int beta, int ply, SearchContex
     if (!w_king) return (pos.side_to_move == Color::White) ? (-kMateScore + ply) : (kMateScore - ply);
     if (!b_king) return (pos.side_to_move == Color::Black) ? (-kMateScore + ply) : (kMateScore - ply);
 
+    // Draw detection (50-move rule & repetition)
+    if (ply > 0) {
+        if (pos.halfmove_clock >= 100 || ctx.is_repetition(pos.zobrist_key, ply)) {
+            return 0;
+        }
+    }
+
+    ctx.path_keys[ply] = pos.zobrist_key;
+    const bool pv_node = (beta - alpha) > 1;
     const int alpha_orig = alpha;
+
     Move tt_move{};
     int tt_score = 0;
     if (ply > 0 && ctx.tt.probe(pos.zobrist_key, depth, alpha, beta, ply, tt_score, tt_move)) {
         return tt_score;
     }
 
+    const bool check = in_check(pos, pos.side_to_move);
+    if (check && ply < kMaxPly - 2) {
+        ++depth; // Check extension
+    }
+
     if (depth <= 0 || ply >= kMaxPly - 1) {
         return quiescence(pos, alpha, beta, ply, ctx);
+    }
+
+    // Spell-safe Null-Move Pruning (disabled when in check, PV, endgame, or active freeze/jump squares)
+    if (allow_null && !pv_node && !check && depth >= 3 &&
+        pos.frozen_mask == 0ULL && pos.jump_square == Square::None &&
+        has_non_pawn_material(pos, pos.side_to_move)) {
+        const int static_eval = evaluate(pos);
+        if (static_eval >= beta) {
+            StateInfo null_st{};
+            make_null_move(pos, null_st);
+            const int r = (depth >= 6) ? 3 : 2;
+            const int null_score = -negamax(pos, depth - 1 - r, -beta, -beta + 1, ply + 1, false, ctx);
+            unmake_null_move(pos, null_st);
+
+            if (ctx.stopped) return 0;
+            if (null_score >= beta) {
+                return beta;
+            }
+        }
     }
 
     MoveList list{};
@@ -176,7 +262,7 @@ int negamax(Position& pos, int depth, int alpha, int beta, int ply, SearchContex
     }
 
     if (list.empty()) {
-        return in_check(pos, pos.side_to_move) ? (-kMateScore + ply) : 0;
+        return check ? (-kMateScore + ply) : 0;
     }
 
     sort_moves(pos, list, tt_move, ply, ctx);
@@ -187,16 +273,31 @@ int negamax(Position& pos, int depth, int alpha, int beta, int ply, SearchContex
 
     for (std::size_t i = 0; i < list.size(); ++i) {
         const Move m = list.moves[i];
+        const Piece moved_piece = pos.piece_on(m.from());
         pos.make_move(m, st);
 
         int score = 0;
         if (i == 0) {
-            score = -negamax(pos, depth - 1, -beta, -alpha, ply + 1, ctx);
+            score = -negamax(pos, depth - 1, -beta, -alpha, ply + 1, true, ctx);
         } else {
-            // Principal Variation Search (null-window scout first)
-            score = -negamax(pos, depth - 1, -alpha - 1, -alpha, ply + 1, ctx);
-            if (!ctx.stopped && score > alpha && score < beta) {
-                score = -negamax(pos, depth - 1, -beta, -alpha, ply + 1, ctx);
+            // Late Move Reduction (LMR) for late quiet non-spell moves
+            int reduction = 0;
+            if (depth >= 3 && i >= 4 && !check && !m.is_capture() && !m.is_promotion() &&
+                m.spell() == SpellType::None) {
+                reduction = (depth >= 6 && i >= 10) ? 2 : 1;
+            }
+
+            if (reduction > 0) {
+                score = -negamax(pos, depth - 1 - reduction, -alpha - 1, -alpha, ply + 1, true, ctx);
+            } else {
+                score = alpha + 1; // Trigger full-depth PVS scout below
+            }
+
+            if (!ctx.stopped && score > alpha) {
+                score = -negamax(pos, depth - 1, -alpha - 1, -alpha, ply + 1, true, ctx);
+                if (!ctx.stopped && score > alpha && score < beta) {
+                    score = -negamax(pos, depth - 1, -beta, -alpha, ply + 1, true, ctx);
+                }
             }
         }
 
@@ -214,6 +315,10 @@ int negamax(Position& pos, int depth, int alpha, int beta, int ply, SearchContex
             if (!m.is_capture() && ply < kMaxPly) {
                 ctx.killers[ply][1] = ctx.killers[ply][0];
                 ctx.killers[ply][0] = m;
+                if (moved_piece != Piece::None) {
+                    int& h = ctx.history[static_cast<int>(moved_piece)][static_cast<int>(m.to())];
+                    h = std::min(h + depth * depth, 30000);
+                }
             }
             break;
         }
@@ -229,12 +334,16 @@ int negamax(Position& pos, int depth, int alpha, int beta, int ply, SearchContex
 
 } // namespace
 
-SearchResult find_best_move(Position& pos, TranspositionTable& tt, const SearchLimits& limits) {
+SearchResult find_best_move(Position& pos, TranspositionTable& tt, const SearchLimits& limits,
+                            std::span<const std::uint64_t> game_history_keys) {
     SearchContext ctx{
         tt,
         std::chrono::steady_clock::now() + std::chrono::milliseconds(limits.movetime_ms),
+        game_history_keys,
+        {},
         0,
         false,
+        {},
         {}
     };
 
@@ -245,7 +354,7 @@ SearchResult find_best_move(Position& pos, TranspositionTable& tt, const SearchL
     best.best_move = root_moves.moves[0];
 
     for (int d = 1; d <= limits.max_depth; ++d) {
-        const int score = negamax(pos, d, -kInfScore, kInfScore, 0, ctx);
+        const int score = negamax(pos, d, -kInfScore, kInfScore, 0, true, ctx);
         if (ctx.stopped && d > 1) break;
 
         Move tt_move{};

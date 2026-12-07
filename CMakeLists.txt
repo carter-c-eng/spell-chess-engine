@@ -15,6 +15,7 @@ add_library(engine_core
     src/eval.cpp
     src/tt.cpp
     src/search.cpp
+    src/match.cpp
     src/cli.cpp
 )
 target_include_directories(engine_core PUBLIC src)
